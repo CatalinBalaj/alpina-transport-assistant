@@ -2,6 +2,8 @@ import streamlit as st
 from datetime import date, datetime
 from uuid import uuid4
 import csv, io, json, hmac
+from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
 st.set_page_config(page_title='Alpina Transport Assistant', page_icon='🚛', layout='wide')
 # Set APP_PASSWORD in Streamlit Secrets, never in GitHub.
@@ -24,9 +26,41 @@ if not st.session_state.get('authenticated'):
     st.stop()
 
 st.title('🚛 Alpina Transport Assistant')
-st.caption('Management burse de transport • Mod pregătire locală — fără publicare reală')
+st.caption('Management burse de transport • Salvare în baza de date — fără publicare reală')
 S = st.session_state
-if 'ads' not in S: S.ads = []
+FIELDS = dict(kind='tip', origin='incarcare', destination='descarcare', start='data_incarcare', end='data_descarcare', vehicle='tip_camion', weight='greutate', ldm='metri_liniari', price='pret', notes='observatii', exchanges='burse', status='status', id='id', created='created_at')
+
+def db(method='GET', params=None, data=None):
+    url = str(st.secrets['SUPABASE_URL']).rstrip('/') + '/rest/v1/anunturi'
+    key = str(st.secrets['SUPABASE_KEY'])
+    if params: url += '?' + urlencode(params)
+    headers = {'apikey': key, 'Content-Type': 'application/json', 'Prefer': 'return=minimal'}
+    if not key.startswith('sb_secret_'): headers['Authorization'] = 'Bearer ' + key
+    req = Request(url, data=None if data is None else json.dumps(data).encode(), headers=headers, method=method)
+    with urlopen(req, timeout=20) as response:
+        raw = response.read()
+        return json.loads(raw) if raw else None
+
+def encode(ad):
+    return {v: ad[k] for k,v in FIELDS.items() if k in ad}
+
+def load_ads():
+    result=[]
+    offset=0
+    while True:
+        rows=db(params={'select':'*','order':'created_at.desc,id.asc','limit':100,'offset':offset})
+        for row in rows:
+            ad={k:row.get(v) for k,v in FIELDS.items()}
+            ad['status']='Arhivat' if str(ad['status']).lower()=='arhivat' else 'Ciornă'
+            result.append(ad)
+        if len(rows)<100: return result
+        offset+=len(rows)
+
+try:
+    S.ads=load_ads()
+except Exception:
+    st.error('Conexiunea cu baza de date a eșuat. Verifică setările Supabase din Secrets și permisiunile tabelului.')
+    st.stop()
 if 'draft' not in S: S.draft = {}
 if 'form_version' not in S: S.form_version = 0
 pages = ['Publicare mărfuri', 'Publicare camioane', 'Anunțuri active', 'Import din Excel', 'Istoric anunțuri', 'Configurare API']
@@ -35,12 +69,12 @@ page = st.sidebar.radio('Meniu', pages, key='page')
 st.sidebar.caption('Trans.eu: neconectat\n\n123cargo: neconectat')
 if st.sidebar.button('Deconectare'):
     S.clear(); st.rerun()
-st.warning('Datele sunt păstrate numai în sesiunea curentă. Exportă copia JSON înainte de închidere. Niciun anunț nu este transmis burselor.')
+st.success('Baza de date conectată. Niciun anunț nu este transmis burselor.')
 
 def save_ad(data):
     data = dict(data)
     data.update(id=uuid4().hex, status='Ciornă', created=datetime.now().isoformat(timespec='seconds'))
-    S.ads.append(data)
+    db('POST', data=encode(data))
 
 def go_form(ad, edit=False):
     S.draft = dict(ad)
@@ -70,11 +104,14 @@ def form(kind):
                 st.error('Completează ruta, datele corecte și cel puțin o bursă.')
             else:
                 data=dict(kind=kind,origin=origin.strip(),destination=destination.strip(),start=str(start),end=str(end),vehicle=vehicle,weight=weight,ldm=ldm,price=price,notes=notes,exchanges=exchanges)
-                if d.get('id'):
-                    for ad in S.ads:
-                        if ad['id']==d['id']: ad.update(data)
-                else: save_ad(data)
-                S.draft={}; st.success('Ciornă salvată. Nu a fost publicată.')
+                try:
+                    if d.get('id'):
+                        db('PATCH', {'id':'eq.'+d['id']}, dict(encode(data), updated_at=datetime.now().astimezone().isoformat()))
+                    else: save_ad(data)
+                except Exception:
+                    st.error('Salvarea a eșuat. Verifică lista înainte de a reîncerca.')
+                else:
+                    S.draft={}; st.success('Ciornă salvată în baza de date. Nu a fost publicată.')
 
 if page in pages[:2]:
     form('Marfă' if page==pages[0] else 'Camion')
@@ -92,7 +129,11 @@ elif page in [pages[2],pages[4]]:
             if ad['status']!='Arhivat':
                 c2.button('Modifică',key='edit'+ad['id'],on_click=go_form,args=(ad,True))
                 if c3.button('Arhivează local',key='archive'+ad['id']):
-                    ad['status']='Arhivat'; st.rerun()
+                    try:
+                        db('PATCH', {'id':'eq.'+ad['id']}, {'status':'Arhivat','updated_at':datetime.now().astimezone().isoformat()})
+                    except Exception:
+                        st.error('Arhivarea a eșuat.')
+                    else: st.rerun()
     st.download_button('Export copie JSON',json.dumps(S.ads,ensure_ascii=False,indent=2),'anunturi.json','application/json')
 elif page==pages[3]:
     st.info('În Excel salvează tabelul ca CSV UTF-8. Importul creează doar ciorne de marfă.')
@@ -108,12 +149,12 @@ elif page==pages[3]:
                 nums={k:float(r[k].replace(',','.')) for k in ['weight','ldm','price']}
                 if not (0<=nums['weight']<=40 and 0<=nums['ldm']<=20 and 0<=nums['price']<float('inf')): raise ValueError(f'Valori invalide: {i}')
                 prepared.append(dict(kind='Marfă',origin=r['origin'],destination=r['destination'],start=str(a),end=str(b),vehicle=r['vehicle'],notes=r.get('notes',''),exchanges=['Trans.eu','123cargo'],**nums))
-            for ad in prepared: save_ad(ad)
+            if prepared:
+                db('POST', data=[dict(encode(ad), status='Ciornă') for ad in prepared])
             st.success(f'{len(prepared)} ciorne importate.')
-        except Exception as e: st.error(f'Import nereușit: {e}')
+        except Exception: st.error('Import nereușit. Verifică formatul CSV și lista înainte de a reîncerca.')
 else:
     st.subheader('Configurare API')
     st.write('Trans.eu — în așteptarea accesului și documentației aplicabile.')
     st.write('123cargo — în așteptarea accesului și documentației aplicabile.')
     st.info('Conectorii reali nu sunt implementați. Cheile vor fi configurate exclusiv în Streamlit Secrets, după confirmarea procedurilor de autentificare.')
-
