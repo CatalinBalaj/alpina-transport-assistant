@@ -1,4 +1,5 @@
 import streamlit as st
+from api_123cargo import simulate
 from datetime import date, datetime
 from uuid import uuid4
 import csv, io, json, hmac
@@ -26,7 +27,7 @@ if not st.session_state.get('authenticated'):
     st.stop()
 
 st.title('🚛 Alpina Transport Assistant')
-st.caption('Management burse de transport • Salvare în baza de date — fără publicare reală')
+st.caption('V4.0 • Management burse de transport — simulare 123cargo, fără publicare reală')
 S = st.session_state
 FIELDS = dict(kind='tip', origin='incarcare', destination='descarcare', start='data_incarcare', end='data_descarcare', vehicle='tip_camion', weight='greutate', ldm='metri_liniari', price='pret', notes='observatii', exchanges='burse', status='status', id='id', created='created_at')
 
@@ -66,7 +67,7 @@ if 'form_version' not in S: S.form_version = 0
 pages = ['Publicare mărfuri', 'Publicare camioane', 'Anunțuri active', 'Import din Excel', 'Istoric anunțuri', 'Configurare API']
 if 'page' not in S: S.page = pages[0]
 page = st.sidebar.radio('Meniu', pages, key='page')
-st.sidebar.caption('Trans.eu: neconectat\n\n123cargo: neconectat')
+st.sidebar.caption('Trans.eu: neconectat\n\n123cargo: simulare locală')
 if st.sidebar.button('Deconectare'):
     S.clear(); st.rerun()
 st.success('Baza de date conectată. Niciun anunț nu este transmis burselor.')
@@ -124,6 +125,26 @@ elif page in [pages[2],pages[4]]:
             st.write(f"{ad['vehicle']} | {ad['weight']} t | {ad['ldm']} LDM | {ad['price']} EUR")
             st.write('Burse vizate: '+', '.join(ad['exchanges']))
             st.caption('Status: '+ad['status']+' — nepublicat')
+            if ad['status'] != 'Arhivat' and '123cargo' in (ad.get('exchanges') or []):
+                st.markdown('**123cargo — simulare locală**')
+                with st.form('sim'+ad['id']):
+                    actions={'Publicare':'publish','Modificare':'update','Retragere':'delete','Listare proprie':'list'}
+                    if ad['kind']=='Marfă': actions['Reactualizare']='uplift'
+                    action=st.selectbox('Operațiune',list(actions))
+                    days=st.number_input('Zile disponibilitate la încărcare (nu durata transportului)',min_value=1,value=1,step=1)
+                    types={'Automat':None,'Prelată':2,'Box':1,'Platformă':3,'Cap tractor':11}
+                    typ=st.selectbox('Caroserie API',list(types))
+                    group=st.checkbox('Grupaj / parțial')
+                    remote=st.text_input('ID fictiv pentru modificare/retragere/reactualizare', 'BM-TEST123' if ad['kind']=='Marfă' else 'BC-TEST123')
+                    km=st.number_input('Tarif camion EUR/km (0 = omis)',min_value=0.0,value=0.0,step=0.1) if ad['kind']=='Camion' else 0
+                    st.caption('Prețul mărfii este interpretat fără TVA. Pentru camion, prețul total din ciornă nu este transmis ca tarif/km.')
+                    if st.form_submit_button('Simulează — fără transmitere'):
+                        try:
+                            result=simulate(ad,actions[action],remote_id=remote,availability_days=int(days),truck_type=types[typ],groupage=group,truck_price_per_km=km or None)
+                            st.success('Simulare generată. Nicio solicitare către bursă.')
+                            st.json(result)
+                        except (ValueError,TypeError,KeyError) as exc:
+                            st.error(str(exc))
             c1,c2,c3=st.columns(3)
             c1.button('Duplică',key='dup'+ad['id'],on_click=go_form,args=(ad,))
             if ad['status']!='Arhivat':
@@ -156,5 +177,5 @@ elif page==pages[3]:
 else:
     st.subheader('Configurare API')
     st.write('Trans.eu — în așteptarea accesului și documentației aplicabile.')
-    st.write('123cargo — în așteptarea accesului și documentației aplicabile.')
-    st.info('Conectorii reali nu sunt implementați. Cheile vor fi configurate exclusiv în Streamlit Secrets, după confirmarea procedurilor de autentificare.')
+    st.write('123cargo — documentație v0.82; simulare locală disponibilă în Anunțuri active.')
+    st.info('Conectorii reali nu sunt activați. Cheile vor fi configurate exclusiv în Streamlit Secrets, după confirmarea procedurilor de autentificare.')
